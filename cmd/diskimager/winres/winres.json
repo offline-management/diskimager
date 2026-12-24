@@ -1,0 +1,100 @@
+{
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "identity": {
+          "name": "OfflineManagement.DiskImager",
+          "version": "0.8.0.0"
+        },
+        "description": "Disk Imager",
+        "minimum-os": "win10",
+        "execution-level": "asInvoker",
+        "ui-access": false,
+        "auto-elevate": false,
+        "dpi-awareness": "system",
+        "disable-theming": false,
+        "disable-window-filtering": false,
+        "high-resolution-scrolling-aware": false,
+        "ultra-high-resolution-scrolling-aware": false,
+        "long-path-aware": true,
+        "printer-driver-isolation": false,
+        "gdi-scaling": false,
+        "segment-heap": false,
+        "use-common-controls-v6": true
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "0.8.0.0",
+          "product_version": "0.8.0.0"
+        },
+        "info": {
+          "0409": {
+            "FileDescription": "Disk Imager",
+            "FileVersion": "0.8.0",
+            "OriginalFilename": "DiskImager.exe",
+            "ProductName": "Disk Imager",
+            "ProductVersion": "0.8.0"
+          }
+        }
+      }
+    }
+  },
+  "RT_GROUP_ICON": {
+    "#1": {
+      "0000": [
+        "icon256.png",
+        "icon64.png",
+        "icon48.png",
+        "icon40.png",
+        "icon32.png",
+        "icon24.png",
+        "icon20.png",
+        "icon16.png"
+      ]
+    },
+    "#2": {
+      "0000": [
+        "tray-green-64.png",
+        "tray-green-48.png",
+        "tray-green-32.png",
+        "tray-green-24.png",
+        "tray-green-20.png",
+        "tray-green-16.png"
+      ]
+    },
+    "#3": {
+      "0000": [
+        "tray-blue-64.png",
+        "tray-blue-48.png",
+        "tray-blue-32.png",
+        "tray-blue-24.png",
+        "tray-blue-20.png",
+        "tray-blue-16.png"
+      ]
+    },
+    "#4": {
+      "0000": [
+        "tray-indigo-64.png",
+        "tray-indigo-48.png",
+        "tray-indigo-32.png",
+        "tray-indigo-24.png",
+        "tray-indigo-20.png",
+        "tray-indigo-16.png"
+      ]
+    },
+    "#5": {
+      "0000": [
+        "tray-orange-64.png",
+        "tray-orange-48.png",
+        "tray-orange-32.png",
+        "tray-orange-24.png",
+        "tray-orange-20.png",
+        "tray-orange-16.png"
+      ]
+    }
+  }
+}
