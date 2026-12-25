@@ -93,8 +93,13 @@ func runUSBUI() {
 			wsChild|wsVisible|style, s(x), s(y), s(cx), s(cy), usbw.hwnd, id, hInst, 0)
 		return hw
 	}
-	intro := child(0, "STATIC", "Plug in a USB stick (1 GB or larger), choose it below and click Write. "+
-		"Everything on the stick is erased. The stick then starts the restore system on any PC.", ssNoPrefix, 14, 12, 492, 40, 0)
+	introText := "Plug in a USB stick (1 GB or larger), choose it below and click Write. " +
+		"Everything on the stick is erased. The stick then starts the restore system on any PC."
+	if runtime.GOARCH == "arm64" {
+		introText = "Plug in a USB stick (4 GB or larger), choose it and click Write. Everything on it is erased. " +
+			"The stick is made from this PC's own recovery image, for PCs of this model."
+	}
+	intro := child(0, "STATIC", introText, ssNoPrefix, 14, 12, 492, 40, 0)
 	usbw.list = child(wsExClient, "LISTBOX", "", wsTabStop|wsVScroll|lbsNotify|lbsNoIntegral, 14, 58, 492, 110, idUSBList)
 	usbw.refresh = child(0, "BUTTON", "Look again", wsTabStop|bsPushButton, 14, 176, 110, 28, idUSBRefresh)
 	usbw.write = child(0, "BUTTON", "Write", wsTabStop|bsDefPushButton, 382, 176, 124, 28, idUSBWrite)

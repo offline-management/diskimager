@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -75,6 +76,9 @@ func usbDisks() []usbstick.Disk {
 	if st, err := os.Stat(filepath.Join(restoreUSBDir(), "omrestore.iso")); err == nil {
 		size = st.Size()
 	}
+	if runtime.GOARCH == "arm64" {
+		size = peStickNeeds
+	}
 	return windisk.USBDisks(size, dataDir())
 }
 
@@ -131,6 +135,10 @@ func cancelUSBWrite() {
 }
 
 func writeUSB(ctx context.Context, id, user string, logf func(string, ...any)) error {
+	if runtime.GOARCH == "arm64" {
+		// The portal's restore system does not start ARM PCs: see usbpe.go.
+		return writePEStick(ctx, id, user, logf)
+	}
 	iso, size, sum, err := fetchRestoreISO(ctx)
 	if err != nil {
 		return err
