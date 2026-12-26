@@ -17,7 +17,7 @@ import (
 const (
 	appName    = "DiskImager"
 	appTitle   = "Disk Imager"
-	appVersion = "0.17.2"
+	appVersion = "0.18.4"
 	minBuild   = 26100 // Windows 11 24H2
 )
 

@@ -128,6 +128,10 @@ func ReadManifestFile(path string) (Manifest, error) {
 type Lineage struct {
 	Kind   string  `json:"kind,omitempty"` // "full" (default) or "incremental"
 	Parent *Parent `json:"parent,omitempty"`
+	// Base: the organization's base image a base-relative image (format
+	// version 3) takes shared blocks from. Needed to restore it.
+	// ("base" itself is taken: a clean Windows image carries "base": true.)
+	Base *Parent `json:"sharedBase,omitempty"`
 }
 
 // Parent identifies the image an incremental builds on.
@@ -150,6 +154,19 @@ func ParseLineage(meta []byte) (Lineage, error) {
 	if l.Kind == "" {
 		l.Kind = KindFull
 	}
+	if l.Base == nil {
+		// The first base-relative images (dev, December 2026) named
+		// their base under "base".
+		var old struct {
+			Base json.RawMessage `json:"base"`
+		}
+		if json.Unmarshal(meta, &old) == nil && len(old.Base) > 0 && old.Base[0] == '{' {
+			var p Parent
+			if json.Unmarshal(old.Base, &p) == nil && p.ID != "" {
+				l.Base = &p
+			}
+		}
+	}
 	switch {
 	case l.Kind == KindFull && l.Parent != nil:
 		return l, errors.New("a full image cannot have a parent")
@@ -157,6 +174,8 @@ func ParseLineage(meta []byte) (Lineage, error) {
 		return l, errors.New("an incremental image must name its parent")
 	case l.Kind != KindFull && l.Kind != KindIncremental:
 		return l, fmt.Errorf("unknown image kind %q", l.Kind)
+	case l.Base != nil && (l.Base.ID == "" || len(l.Base.SHA256) != 64):
+		return l, errors.New("a base-relative image must name its base")
 	}
 	return l, nil
 }
@@ -165,6 +184,9 @@ func ParseLineage(meta []byte) (Lineage, error) {
 type ChainSource struct {
 	Open func() (io.ReadCloser, error)
 	Size int64 // -1 if unknown
+	// Base is the base image a base-relative image was made against. It
+	// is read once, after the image, to fill in what the image refers to.
+	Base *ChainSource
 }
 
 // ApplyChain verifies each image of a chain and writes the disk it
@@ -179,6 +201,9 @@ func ApplyChain(chain []ChainSource, open func(meta []byte) (io.WriterAt, error)
 	var total, base int64
 	for _, c := range chain {
 		total += max(c.Size, 0)
+		if c.Base != nil {
+			total += max(c.Base.Size, 0)
+		}
 	}
 	var (
 		out  io.WriterAt
@@ -190,8 +215,20 @@ func ApplyChain(chain []ChainSource, open func(meta []byte) (io.WriterAt, error)
 		if err != nil {
 			return nil, err
 		}
-		r, err := VerifyStreamTo(rc, c.Size, func(meta []byte) (io.WriterAt, error) {
-			l, err := ParseLineage(meta)
+		var (
+			fill *BaseFiller
+			l    Lineage
+		)
+		r, err := VerifyStreamTo(rc, c.Size, func(meta []byte) (w io.WriterAt, err error) {
+			// What the image takes from its base is noted, and filled in
+			// below, before the next image is laid over it.
+			defer func() {
+				if err == nil {
+					fill = &BaseFiller{Out: w}
+					w = fill
+				}
+			}()
+			l, err = ParseLineage(meta)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 			}
@@ -227,6 +264,28 @@ func ApplyChain(chain []ChainSource, open func(meta []byte) (io.WriterAt, error)
 			return nil, err
 		}
 		base += r.FileSize
+		if fill.Runs() > 0 {
+			if l.Base == nil || c.Base == nil {
+				return nil, fmt.Errorf("image %d of the chain is made against a base image, which is missing", i+1)
+			}
+			brc, err := c.Base.Open()
+			if err != nil {
+				return nil, err
+			}
+			br, err := fill.Fill(brc, c.Base.Size, func(done, _ int64) {
+				if progress != nil {
+					progress(base+done, total)
+				}
+			})
+			brc.Close()
+			if err != nil {
+				return nil, err
+			}
+			if fmt.Sprintf("%x", br.SHA256) != l.Base.SHA256 {
+				return nil, fmt.Errorf("image %d of the chain was made against another base image", i+1)
+			}
+			base += br.FileSize
+		}
 		if i > 0 {
 			res[i-1].Manifest = nil // only the last image's is kept: a long chain's would add up
 		}

@@ -59,9 +59,10 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // Trailer summarizes a completed image. It is stored in the END record.
 type Trailer struct {
 	Records       int64     `json:"records"`
-	CapturedBytes int64     `json:"capturedBytes"` // disk bytes covered by all records
-	ZeroBytes     int64     `json:"zeroBytes"`     // of which stored as zero records
-	StoredBytes   int64     `json:"storedBytes"`   // payload bytes in the file
+	CapturedBytes int64     `json:"capturedBytes"`       // disk bytes covered by all records
+	ZeroBytes     int64     `json:"zeroBytes"`           // of which stored as zero records
+	StoredBytes   int64     `json:"storedBytes"`         // payload bytes in the file
+	BaseBytes     int64     `json:"baseBytes,omitempty"` // of CapturedBytes, taken from the base image
 	FinishedUTC   time.Time `json:"finishedUtc"`
 }
 
@@ -124,6 +125,7 @@ type Writer struct {
 	t    Trailer
 	hdr  [recordHeaderLen]byte
 	done bool
+	ver  uint32
 	man  Manifest
 	sum  []byte
 }
@@ -160,17 +162,31 @@ func Create(path string, metadata []byte) (*Writer, error) {
 
 // NewWriter starts an image on sink and writes the header with metadata.
 func NewWriter(sink Sink, metadata []byte) (*Writer, error) {
+	return newWriter(sink, metadata, FormatVersion)
+}
+
+// BaseFormatVersion marks an image that refers to a base image (base.go).
+// Readers that do not know it refuse the image, which is right: without
+// the base it is not a whole disk.
+const BaseFormatVersion = 3
+
+// NewBaseWriter starts a base-relative image; write it with WritePiece.
+func NewBaseWriter(sink Sink, metadata []byte) (*Writer, error) {
+	return newWriter(sink, metadata, BaseFormatVersion)
+}
+
+func newWriter(sink Sink, metadata []byte, version uint32) (*Writer, error) {
 	if len(metadata) > maxMetadataLen {
 		sink.Abort()
 		return nil, errors.New("dimg: metadata too large")
 	}
-	w := &Writer{sink: sink, h: sha256.New()}
+	w := &Writer{sink: sink, h: sha256.New(), ver: version}
 	w.bw = bufio.NewWriterSize(countWriter{sink, &w.n}, 8<<20)
 	w.w = io.MultiWriter(w.bw, w.h)
 
 	var pre [preambleLen]byte
 	copy(pre[:8], Magic)
-	binary.LittleEndian.PutUint32(pre[8:], FormatVersion)
+	binary.LittleEndian.PutUint32(pre[8:], version)
 	binary.LittleEndian.PutUint32(pre[12:], uint32(len(metadata)))
 	if _, err := w.w.Write(pre[:]); err != nil {
 		w.Abort()
@@ -184,6 +200,9 @@ func NewWriter(sink Sink, metadata []byte) (*Writer, error) {
 }
 
 func (w *Writer) writeRecord(typ byte, diskOff int64, length uint32, crc uint32, payload []byte) error {
+	if typ == RecBase && w.ver < BaseFormatVersion {
+		return errors.New("dimg: a base record in an image that names no base")
+	}
 	h := w.hdr[:]
 	clear(h)
 	h[0] = typ
@@ -203,8 +222,11 @@ func (w *Writer) writeRecord(typ byte, diskOff int64, length uint32, crc uint32,
 		w.t.Records++
 		w.t.CapturedBytes += int64(length)
 		w.t.StoredBytes += int64(len(payload))
-		if typ == RecZero {
+		switch typ {
+		case RecZero:
 			w.t.ZeroBytes += int64(length)
+		case RecBase:
+			w.t.BaseBytes += int64(length)
 		}
 	}
 	return nil

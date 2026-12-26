@@ -222,6 +222,7 @@ func (d *destination) createSlot(ctx context.Context, disk *diskInfo, osi osMeta
 		ClientVersion: appVersion,
 	}
 	lineage.Request(&req, d.last, d.full)
+	req.SharedBase = !d.gold
 	if d.gold {
 		req.Gold, req.Setup, req.Joined, req.Hardware = true, d.setup, d.joined, smbiosSystem().Hardware()
 		req.Parent, req.ParentSHA256 = "", ""
@@ -231,6 +232,18 @@ func (d *destination) createSlot(ctx context.Context, disk *diskInfo, osi osMeta
 		return err
 	}
 	d.plan = lineage.Decide(u, d.last)
+	if u.SharedBase != nil && d.plan.Prev == nil && !d.gold {
+		// The organization's base image: this backup stores only what
+		// it does not hold. Without its index the backup is stored whole.
+		if x, err := d.sharedIndex(ctx, u); err != nil {
+			lg.Printf("the index of the organization's base image %s could not be had (%v); this backup is stored whole", u.SharedBase.ID, err)
+		} else {
+			d.plan.Base = x
+			d.plan.Lineage.Base = &dimg.Parent{ID: u.SharedBase.ID, SHA256: u.SharedBase.SHA256}
+			lg.Printf("stored against the organization's base image %s (%d blocks, %s): only what it does not hold is uploaded",
+				u.SharedBase.ID, x.Blocks(), humanBytes(int64(x.Blocks())*dimg.BaseBlock))
+		}
+	}
 	switch {
 	case d.plan.Prev != nil:
 		lg.Printf("incremental #%d on upload %s", u.ChainLength, u.Parent)
@@ -320,4 +333,26 @@ func saveLastDestination(s string) {
 	}
 	defer k.Close()
 	k.SetStringValue("LastDestination", s)
+}
+
+// sharedIndex loads the index of the base image the portal offered, from
+// this PC's copy if it has one, else from the portal.
+func (d *destination) sharedIndex(ctx context.Context, u *cloud.Upload) (*dimg.BaseIndex, error) {
+	path := filepath.Join(dataDir(), "base-"+u.SharedBase.ID+".dbx")
+	if st, err := os.Stat(path); err != nil || st.Size() != u.SharedBase.IndexSize {
+		old, _ := filepath.Glob(filepath.Join(dataDir(), "base-*.dbx*")) // another base's, or a damaged copy
+		for _, f := range old {
+			os.Remove(f)
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+		if err := d.Cloud.SharedIndex(ctx, u, path); err != nil {
+			return nil, err
+		}
+	}
+	x, err := dimg.LoadBaseIndex(path)
+	if err != nil {
+		os.Remove(path)
+	}
+	return x, err
 }

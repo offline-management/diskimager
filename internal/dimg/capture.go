@@ -38,6 +38,9 @@ type CaptureOptions struct {
 	// Prev is the manifest of the backup this one builds on. Pieces that
 	// match it are left out of the image (an incremental).
 	Prev Manifest
+	// Base is the index of the organization's base image. Blocks it holds
+	// are stored as references (the Writer must be a NewBaseWriter).
+	Base *BaseIndex
 }
 
 type chunk struct {
@@ -54,8 +57,9 @@ type record struct {
 	length  uint32
 	crc     uint32
 	payload []byte
-	srcBuf  []byte // read buffer to return to the pool after writing
-	dstBuf  []byte // compression buffer to recycle after writing
+	more    []record // the piece's own data, after its base record
+	srcBuf  []byte   // read buffer to return to the pool after writing
+	dstBuf  []byte   // compression buffer to recycle after writing
 }
 
 var zeroBlock = make([]byte, 64<<10)
@@ -191,6 +195,8 @@ func Capture(ctx context.Context, w *Writer, exts []Extent, opt CaptureOptions) 
 				case zero:
 					r.typ = RecZero
 					pool <- c.buf
+				case opt.Base != nil && r.fromBase(opt.Base, enc, c.data):
+					pool <- c.buf
 				default:
 					r.crc = crc32.Checksum(c.data, castagnoli)
 					var dst []byte
@@ -222,13 +228,18 @@ func Capture(ctx context.Context, w *Writer, exts []Extent, opt CaptureOptions) 
 			var err error
 			if !r.skip {
 				err = w.writeRecord(r.typ, r.diskOff, r.length, r.crc, r.payload)
+				for _, m := range r.more {
+					if err == nil {
+						err = w.writeRecord(m.typ, m.diskOff, m.length, m.crc, m.payload)
+					}
+				}
 			}
 			if err != nil {
 				fail(fmt.Errorf("writing image: %w", err))
 			} else {
 				w.man = append(w.man, r.piece)
 				if opt.Progress != nil {
-					opt.Progress(int64(r.length))
+					opt.Progress(int64(r.piece.Len))
 				}
 			}
 		}

@@ -69,6 +69,9 @@ func (s Store) Save(uploadID string, sha []byte, m dimg.Manifest) error {
 type Plan struct {
 	Lineage dimg.Lineage  // goes into the image metadata
 	Prev    dimg.Manifest // pieces to leave out; nil for a full image
+	// Base: the index of the organization's base image; blocks it holds
+	// are stored as references (Lineage.Base names the image).
+	Base *dimg.BaseIndex
 }
 
 // Request fills in the parent fields of a create request (none if full is

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -54,7 +55,7 @@ func readHeader(r io.Reader) (uint32, []byte, error) {
 		return 0, nil, fmt.Errorf("not a .dimg image (bad magic)")
 	}
 	ver := binary.LittleEndian.Uint32(pre[8:])
-	if ver != 1 && ver != FormatVersion {
+	if ver != 1 && ver != FormatVersion && ver != BaseFormatVersion {
 		return 0, nil, fmt.Errorf("unsupported .dimg format version %d", ver)
 	}
 	n := binary.LittleEndian.Uint32(pre[12:])
@@ -216,6 +217,26 @@ func VerifyStreamTo(src io.Reader, size int64, open func(meta []byte) (io.Writer
 			}
 			if open != nil { // only a restore needs the list; a check alone keeps no per-piece memory
 				man = append(man, m...)
+			}
+			continue
+		case RecBase:
+			if ver < BaseFormatVersion || crc32.Checksum(payload, castagnoli) != crc {
+				return nil, fmt.Errorf("%w: bad base record at byte %d", ErrCorrupt, recAt)
+			}
+			runs, err := decodeRuns(diskOff, length, payload)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v at byte %d", ErrCorrupt, err, recAt)
+			}
+			if out != nil {
+				bt, ok := out.(BaseTarget)
+				if !ok {
+					return nil, errors.New("this image is made against a base image, which is needed to restore it")
+				}
+				for _, r := range runs {
+					if err := bt.FromBase(r); err != nil {
+						return nil, err
+					}
+				}
 			}
 			continue
 		case RecZero:

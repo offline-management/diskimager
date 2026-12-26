@@ -231,6 +231,7 @@ type Agent struct {
 	jobsDone   chan struct{}
 	baseCtx    context.Context
 	upgrading  string // version being installed
+	held       int    // procedures in progress that an update would cut off (Hold)
 
 	tasks       chan task
 	missingKick chan struct{}
@@ -239,6 +240,7 @@ type Agent struct {
 	scannedAt   time.Time
 	gathered    string
 	gatherErr   string
+	travel      *api.Travel // travel mode, as the portal last said
 	taskText    string
 	taskWoke    time.Time
 	seen        map[string]bool // assignment IDs already queued this run
@@ -303,6 +305,8 @@ type LocalStatus struct {
 	ScannedAt time.Time         `json:"scannedAt,omitzero"`
 	Gathered  string            `json:"gathered,omitempty"`
 	GatherErr string            `json:"gatherErr,omitempty"`
+	// Travel is set while travel mode is switched on for this machine.
+	Travel *api.Travel `json:"travel,omitempty"`
 }
 
 func (a *Agent) deviceStatus() api.DeviceStatus {
@@ -350,7 +354,7 @@ func (a *Agent) Status() LocalStatus {
 	return LocalStatus{Registered: a.st.DeviceID != "", Connected: a.connected, Error: a.lastErr,
 		Code: a.st.Code, CodeDisplay: a.st.CodeDisplay, StatusURL: a.pageURL(), Owner: a.st.Owner,
 		DeviceID: a.st.DeviceID, Status: a.deviceStatus(), Suggestions: append([]api.DriverSuggestion(nil), a.suggestions...),
-		Scan: a.scan, ScannedAt: a.scannedAt, Gathered: a.gathered, GatherErr: a.gatherErr}
+		Scan: a.scan, ScannedAt: a.scannedAt, Gathered: a.gathered, GatherErr: a.gatherErr, Travel: a.travel}
 }
 
 // Client is the portal client acting as this PC (nil before it is
@@ -411,6 +415,7 @@ func (a *Agent) startJob(origin string, full, gold bool) error {
 		size, err := a.cfg.Backup(ctx, j)
 		cancel()
 		last := &api.LastBackup{Finished: time.Now(), OK: err == nil, Size: size, Origin: origin}
+		_, last.UploadID = j.progress()
 		switch {
 		case err == nil:
 			a.cfg.Logf("backup finished: %d bytes", size)
@@ -571,6 +576,14 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.save()
 		}
 		imaging := a.job != nil
+		if (resp.Travel == nil) != (a.travel == nil) || resp.Travel != nil && *resp.Travel != *a.travel {
+			if resp.Travel == nil {
+				a.cfg.Logf("travel mode: switched off for this PC")
+			} else {
+				a.cfg.Logf("travel mode: on for this PC (%s; gold image %s)", resp.Travel.State, resp.Travel.Image)
+			}
+		}
+		a.travel = resp.Travel
 		a.mu.Unlock()
 		for _, as := range resp.Assignments {
 			if !a.seen[as.ID] { // seen is only used by this goroutine
@@ -703,7 +716,7 @@ func (a *Agent) enroll(ctx context.Context, tok string) {
 func (a *Agent) maybeUpgrade(ctx context.Context, o *api.UpgradeOffer, explicit bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.cfg.ApplyUpgrade == nil || a.job != nil || a.upgrading != "" {
+	if a.cfg.ApplyUpgrade == nil || a.job != nil || a.upgrading != "" || a.held > 0 {
 		return
 	}
 	if f := a.st.FailedUpgrade; f != nil && f.Version == o.Version && time.Since(f.At) < failedRetry && !explicit {
@@ -785,6 +798,37 @@ func (a *Agent) queueTask(t task) {
 		a.cfg.Logf("too many queued tasks; dropping one")
 	}
 }
+
+// TravelStep reports what travel mode is doing ("" when it is over), for
+// the PC's page: its user watches the steps there.
+func (a *Agent) TravelStep(step string) {
+	if step != "" {
+		step = api.TravelTask + step
+	}
+	a.setTask(step)
+}
+
+// Hold keeps DiskImager from updating itself until the returned function
+// is called: for a procedure of several steps (a reload, travel mode) that
+// lives in this process, between whose steps the PC looks idle. An update
+// installed then would end the procedure without a word.
+func (a *Agent) Hold() (release func()) {
+	a.mu.Lock()
+	a.held++
+	a.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			a.held--
+			a.mu.Unlock()
+		})
+	}
+}
+
+// ShowTask shows s as what the PC is doing, on its row of the website
+// ("": nothing).
+func (a *Agent) ShowTask(s string) { a.setTask(s) }
 
 // setTask shows what a task is doing. Each new text is reported with the
 // next poll; the poll is cut short for it at most every few seconds, so a

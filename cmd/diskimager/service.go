@@ -42,6 +42,7 @@ func (winService) Execute(args []string, req <-chan svc.ChangeRequest, status ch
 	}
 	lg := &rotatingLog{Path: filepath.Join(dataDir(), "logs", "service.log")}
 	lg.Printf("%s %s service starting", appName, appVersion)
+	restorePower(lg.Printf) // a backup that died with the power plan changed
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -53,6 +54,7 @@ func (winService) Execute(args []string, req <-chan svc.ChangeRequest, status ch
 	resumeFit(lg.Printf)
 	resumeRename(lg.Printf, a) // before the first report, so the portal sees the new name pending
 	done := make(chan struct{})
+	go cleanTravelBoot(lg.Printf) // left by a procedure that stopped, or just used
 	go servePipe(ctx, a, lg.Printf)
 	go func() {
 		a.Run(ctx)
@@ -108,7 +110,7 @@ func newAgent(lg *rotatingLog, stop func()) (*agent.Agent, error) {
 		Collect:     collectInventory,
 		Deploy:      deployAssignment,
 		Diagnose:    diagnose,
-		Restart:     restartComputer,
+		Restart:     func(arg string) error { return restartComputer(serviceAgent, arg, lg.Printf) },
 		USB:         agentUSB,
 		FindMissing: findMissing,
 	}
@@ -123,8 +125,14 @@ func newAgent(lg *rotatingLog, stop func()) (*agent.Agent, error) {
 	}
 	cfg.WriteUSB = func(id string) error { return startUSBWrite(id, "a technician, from the website", lg.Printf) }
 	cfg.Uninstall = func() error { return removeSelf(lg.Printf, stop) }
-	return agent.New(cfg)
+	a, err := agent.New(cfg)
+	serviceAgent = a
+	return a, err
 }
+
+// serviceAgent is the service's agent, for what the website asks of it
+// after it was made (a reload's backup).
+var serviceAgent *agent.Agent
 
 func deviceInfo() uploadapi.DeviceInfo {
 	host, _ := os.Hostname()
@@ -195,6 +203,7 @@ func serviceBackup(ctx context.Context, j *agent.Job) (int64, error) {
 		lg.Printf("backup started (%s)", j.Origin)
 	}
 	defer stayAwake()()
+	defer powerAlwaysOn(lg.Printf)()
 
 	res, err := runImage(ctx, dest, prog, lg)
 	if err != nil {

@@ -39,8 +39,10 @@ type pipeResponse struct {
 	Error   string `json:"opError,omitempty"`
 	// The restore USB stick being written (or the last one), and for
 	// usb-list the USB disks.
-	USB      *usbJobState    `json:"usb,omitempty"`
-	USBDisks []usbstick.Disk `json:"usbDisks,omitempty"`
+	USB *usbJobState `json:"usb,omitempty"`
+	// The travel procedure, once it was started (travel.go).
+	TravelJob *travelJobState `json:"travelJob,omitempty"`
+	USBDisks  []usbstick.Disk `json:"usbDisks,omitempty"`
 }
 
 func servePipe(ctx context.Context, a *agent.Agent, logf func(string, ...any)) {
@@ -113,11 +115,17 @@ func handlePipe(h windows.Handle, a *agent.Agent, logf func(string, ...any)) {
 		}
 	case "usb-cancel":
 		cancelUSBWrite()
+	case "travel":
+		// Any signed-in user of the laptop: it is theirs to travel with,
+		// and only happens while a technician has switched travel mode on.
+		if err := startTravel(a, pipeClientUser(h), logf); err != nil {
+			resp.Error = err.Error()
+		}
 	case "status", "usb-status":
 	default:
 		resp.Error = "unknown request"
 	}
-	resp.LocalStatus, resp.Version, resp.USB = a.Status(), appVersion, usbState()
+	resp.LocalStatus, resp.Version, resp.USB, resp.TravelJob = a.Status(), appVersion, usbState(), travelState()
 	out, _ := json.Marshal(resp)
 	var w uint32
 	windows.WriteFile(h, out, &w, nil)

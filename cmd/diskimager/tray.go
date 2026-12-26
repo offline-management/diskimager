@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -63,6 +64,7 @@ const (
 	menuCopy   = 5
 	menuSite   = 4
 	menuUSB    = 6
+	menuTravel = 7
 	menuDriver = 100 // + index of the suggestion
 
 	ninBalloonUserClick = wmUser + 5
@@ -93,6 +95,8 @@ type trayApp struct {
 	hwnd           uintptr
 	nid            notifyIconData
 	taskbarCreated uintptr
+
+	travelSaid string // the travel step last announced
 
 	mu       sync.Mutex
 	status   *pipeResponse
@@ -365,6 +369,8 @@ func (t *trayApp) update() {
 		return
 	}
 	t.announceUSB(r.USB)
+	t.announceTravel(r.TravelJob)
+	travelWelcome(r.Travel)
 	// After an upgrade (or a rollback), hand over to the installed
 	// version's tray. The installed exe always matches the running service.
 	// A tray started by such a hand-over never hands over again, so a
@@ -511,6 +517,29 @@ func openPortal(url string) {
 	windows.ShellExecute(0, u16("open"), u16(url), nil, nil, windows.SW_SHOWNORMAL)
 }
 
+// openTravelPage shows the PC's travel page, with the steps and where the
+// procedure is, over the whole screen: nobody looks at a tray icon.
+// Microsoft Edge does that by itself (a window of its own, closed with
+// Alt+F4); without Edge the page opens in the usual browser.
+func openTravelPage(statusURL string) {
+	u := strings.Replace(statusURL, "/device?", "/device/travel?", 1)
+	if cloudURL == "" || !strings.HasPrefix(u, cloudURL+"/device/travel?") {
+		return
+	}
+	for _, dir := range []string{os.Getenv("ProgramFiles(x86)"), os.Getenv("ProgramFiles")} {
+		edge := filepath.Join(dir, "Microsoft", "Edge", "Application", "msedge.exe")
+		if _, err := os.Stat(edge); dir == "" || err != nil {
+			continue
+		}
+		// A profile of its own: with Edge open already, --kiosk would only add a tab there.
+		profile := filepath.Join(os.TempDir(), "offline.management-travel")
+		if exec.Command(edge, "--kiosk", u, "--edge-kiosk-type=fullscreen", "--no-first-run", "--user-data-dir="+profile).Start() == nil {
+			return
+		}
+	}
+	openPortal(u)
+}
+
 func (t *trayApp) menu() {
 	t.mu.Lock()
 	r, err := t.status, t.err
@@ -546,12 +575,31 @@ func (t *trayApp) menu() {
 			procSetMenuDefaultItem.Call(m, menuSite, 0)
 		}
 	}
-	if canBackup {
+	if r != nil && r.Travel != nil && r.Travel.State == uploadapi.TravelAway {
+		// The trip's Windows is thrown away; what counts is at home.
+		add(mfString|mfGrayed, menuBackup, "Back up now (not during a trip)")
+	} else if canBackup {
 		add(mfString, menuBackup, "Back up now")
 	} else {
 		add(mfString|mfGrayed, menuBackup, "Back up now")
 	}
 	add(mfString, menuUSB, "Make a restore USB stick…")
+	// Travel mode: always listed, usable once a technician has switched
+	// it on for this PC on the website.
+	var travel *uploadapi.Travel
+	if err == nil && r != nil {
+		travel = r.Travel
+	}
+	switch {
+	case travel == nil:
+		add(mfString|mfGrayed, menuTravel, "Travel mode (not switched on for this PC)")
+	case r.TravelJob != nil && r.TravelJob.Running:
+		add(mfString|mfGrayed, menuTravel, "Travel mode: "+r.TravelJob.Step+"…")
+	case travel.State == uploadapi.TravelAway:
+		add(mfString, menuTravel, "Travel mode: bring my Windows back…")
+	default:
+		add(mfString, menuTravel, "Travel mode: prepare this laptop for travel…")
+	}
 	if err == nil && r != nil && len(r.Suggestions) > 0 {
 		procAppendMenuW.Call(m, mfSeparator, 0, 0)
 		for i, s := range r.Suggestions {
@@ -592,6 +640,33 @@ func (t *trayApp) menu() {
 				t.balloon("Machine code "+r.CodeDisplay+" copied", "Paste it in a message to your technician, or read it to them.", false)
 			}
 		}
+	case menuTravel:
+		if travel == nil {
+			break
+		}
+		go func() {
+			// In front and with the keyboard (a box without an owner opens
+			// behind otherwise); No is the default: Enter wipes nothing.
+			closeTravelWelcome() // or the question opens behind it
+			if messageBox(0, travelConfirm(travel), appTitle+" travel mode", mbYesNo|mbIconWarning|0x100|0x10000|0x40000) != idYes {
+				return
+			}
+			// Programs first: what is unsaved in them would be missing from
+			// the backup. On the way back too: the trip's Windows is replaced.
+			if !closeForTravel() {
+				return
+			}
+			resp, err := askService("travel")
+			if err == nil && resp.Error != "" {
+				err = fmt.Errorf("%s", resp.Error)
+			}
+			if err != nil {
+				messageBox(0, "Travel mode could not start:\n\n"+err.Error(), appTitle, mbIconWarning)
+				return
+			}
+			openTravelPage(r.StatusURL)
+			t.refresh()
+		}()
 	case menuSite:
 		openPortal(cloudURL + "/")
 	case menuOpen:
@@ -653,5 +728,90 @@ func (t *trayApp) announceUSB(u *usbJobState) {
 		t.balloon("The restore USB stick is ready", "You can take it out now. Keep it with the PC.", false)
 	default:
 		t.balloon("The USB stick was not written", u.Error, true)
+	}
+}
+
+// announceTravel says each step of the travel procedure once.
+func (t *trayApp) announceTravel(j *travelJobState) {
+	if j == nil {
+		return
+	}
+	said := j.Step + "|" + j.Error
+	if j.Restart {
+		said += "|restart"
+	}
+	if said == t.travelSaid {
+		return
+	}
+	t.travelSaid = said
+	switch {
+	case j.Error != "":
+		t.balloon("Travel mode stopped", j.Error, true)
+	case j.Restart:
+		t.balloon("Travel mode: restarting", "This laptop restarts in a few seconds. Leave it on and plugged in.", false)
+	case j.Running:
+		t.balloon("Travel mode", j.Step+". Please do not use the laptop meanwhile.", false)
+	}
+}
+
+var travelWelcomed sync.Once
+
+// travelWelcome tells the person, once, on the trip's Windows, what this
+// laptop now is and how their own Windows comes back. The note that it
+// was said is kept in their profile, which is new on every trip.
+func travelWelcome(t *uploadapi.Travel) {
+	if t == nil || t.State != uploadapi.TravelAway {
+		return
+	}
+	travelWelcomed.Do(func() {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			return
+		}
+		mark := filepath.Join(dir, "offline.management-travel-welcome")
+		if _, err := os.Stat(mark); err == nil {
+			return
+		}
+		os.WriteFile(mark, nil, 0o600)
+		go func() {
+			// Windows opens the Start menu by itself at a new account's
+			// first sign-in, over everything: wait until it is closed.
+			for i := 0; i < 600 && shellSurfaceInFront(); i++ {
+				time.Sleep(time.Second)
+			}
+			messageBox(0, travelWelcomeTitle+"\n\n"+
+				"Nothing of yours is on it: your own Windows and files are in your organization's backup, not here. What you save on this laptop during the trip is NOT backed up.\n\n"+
+				"After your trip: click the DiskImager icon next to the clock, choose \"Travel mode: bring my Windows back\", and call your technician. Only they can approve it.",
+				appTitle+" travel mode", 0x40 /* information */ |0x10000|0x40000)
+		}()
+	})
+}
+
+const travelWelcomeTitle = "This laptop is ready for your trip."
+
+var (
+	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
+	procFindWindowW         = user32.NewProc("FindWindowW")
+)
+
+// shellSurfaceInFront reports whether the Start menu, Search or another
+// of Windows' own full surfaces has the foreground.
+func shellSurfaceInFront() bool {
+	h, _, _ := procGetForegroundWindow.Call()
+	if h == 0 {
+		return false
+	}
+	cls := make([]uint16, 64)
+	procGetClassNameW.Call(h, uintptr(unsafe.Pointer(&cls[0])), uintptr(len(cls)))
+	return windows.UTF16ToString(cls) == "Windows.UI.Core.CoreWindow"
+}
+
+// closeTravelWelcome closes the trip's notice if it is still open (it and
+// travel mode's question have the same title; only the notice can be open
+// when this is called).
+func closeTravelWelcome() {
+	if h, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(u16("#32770"))), uintptr(unsafe.Pointer(u16(appTitle+" travel mode")))); h != 0 {
+		procPostMessageW.Call(h, 0x0010 /* WM_CLOSE */, 0, 0)
+		time.Sleep(300 * time.Millisecond)
 	}
 }

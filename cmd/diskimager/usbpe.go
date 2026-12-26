@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"offline.management/diskimager/internal/cloud"
@@ -30,7 +31,12 @@ const peStickNeeds = 3 << 30
 // peStickScript builds the stick on disk $env:OM_DISK from the work
 // folder $env:OM_WORK, with the restore program $env:OM_EXE. It prints
 // "STEP <n> <what>" as it goes.
-const peStickScript = `$ErrorActionPreference = 'Stop'
+const peStickScript = peHead + peStickTail + peFoot
+
+// peHead makes $w\boot.wim (and boot.sdi): this PC's recovery image with
+// its drivers and the restore program. With $env:OM_WIFI, the Wi-Fi
+// network the PC is on now goes in too (travel.go).
+const peHead = `$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $w = $env:OM_WORK
@@ -70,23 +76,54 @@ try {
   # cannot start ends Windows PE (the PC restarts).
   $sys = "$w\mnt\Windows\System32"
   Copy-Item $env:OM_EXE "$sys\omrestore.exe" -Force
+  if ($env:OM_WIFI) {
+    # The Wi-Fi network this PC is on now, with its key: the restore
+    # system has no other way onto it. It stays on this PC's disk, inside
+    # the image, and goes when the disk is rewritten.
+    # Which one: Windows' own list of connected networks first (netsh's
+    # "show interfaces" is refused when location access is off, Windows
+    # 11 24H2), then netsh.
+    $prof = ''
+    try {
+      $wl = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' -and $_.NdisPhysicalMedium -eq 9 })
+      foreach ($a in $wl) { $n = (Get-NetConnectionProfile -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue).Name; if ($n) { $prof = [string]$n } }
+    } catch {}
+    if (-not $prof) {
+      foreach ($l in (netsh wlan show interfaces)) { if ($l -match '^\s*Profile\s*:\s*(.+?)\s*$') { $prof = $Matches[1] } }
+    }
+    if ($prof) {
+      New-Item -ItemType Directory "$sys\omwifi" -Force | Out-Null
+      $out = (netsh wlan export profile "name=$prof" key=clear "folder=$sys\omwifi" | Out-String).Trim()
+      if (@(Get-ChildItem "$sys\omwifi" -Filter *.xml -ErrorAction SilentlyContinue).Count -gt 0) { "NOTE Wi-Fi network $prof added" }
+      else { "NOTE Wi-Fi network $prof NOT added; the restore system will ask for it: $out" }
+    } else {
+      "NOTE no Wi-Fi network in use (or Windows did not say which): the restore system uses a cable, or asks for a network"
+    }
+  }
   # What the screen shows is also kept on the stick (omrestore.log), for
   # whoever helps when a restore goes wrong.
   Set-Content "$sys\omrestore.cmd" -Encoding ascii @('@echo off', 'title offline.management restore',
     'echo.', 'echo   offline.management restore is starting. This takes up to a minute.',
     'wpeinit',
+    'if exist %SYSTEMROOT%\System32\omwifi\*.xml net start wlansvc >nul 2>&1',
+    'for %%f in (%SYSTEMROOT%\System32\omwifi\*.xml) do netsh wlan add profile filename="%%f" >nul 2>&1',
     'for %%d in (C D E F G H I J K L M N) do if exist %%d:\omrestore.id set OM_LOG=%%d:\omrestore.log',
-    'if defined OM_LOG echo started %DATE% %TIME% >> %OM_LOG%',
+    # OM_NOTE always names something: ">> %OM_LOG%" with no stick to log
+    # to is a syntax error, which ends the script and restarts the PC.
+    'set OM_NOTE=nul', 'if defined OM_LOG set OM_NOTE=%OM_LOG%',
+    'echo started %DATE% %TIME% >> %OM_NOTE%',
     '%SYSTEMROOT%\System32\omrestore.exe',
     'set OM_END=%ERRORLEVEL%',
-    'if defined OM_LOG echo the restore program ended with %OM_END% >> %OM_LOG%',
+    'echo the restore program ended with %OM_END% >> %OM_NOTE%',
     # Never restart without a word: when this script ends, Windows PE
     # restarts the PC.
     'echo.', 'echo   The restore program stopped (%OM_END%). Press a key to restart the PC.', 'pause >nul')
   Set-Content "$sys\winpeshl.ini" -Encoding ascii @('[LaunchApps]', '%SYSTEMROOT%\System32\cmd.exe, /c %SYSTEMROOT%\System32\omrestore.cmd')
   Dismount-WindowsImage -Path "$w\mnt" -Save | Out-Null
   $mounted = $false
-  if ((Get-Item "$w\boot.wim").Length -ge 4GB) { throw 'The recovery image with this PC''s drivers is larger than 4 GB, which the stick''s file system cannot hold.' }
+`
+
+const peStickTail = `  if ((Get-Item "$w\boot.wim").Length -ge 4GB) { throw 'The recovery image with this PC''s drivers is larger than 4 GB, which the stick''s file system cannot hold.' }
 
   Step 4 'Preparing the stick'
   $disk = Get-Disk -Number $n
@@ -134,7 +171,9 @@ try {
   bcdedit /store $s /set '{bootmgr}' timeout 0 | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'The stick''s start-up settings could not be written.' }
   "DONE $count drivers, image $([int]((Get-Item "$u\sources\boot.wim").Length / 1MB)) MB"
-} catch {
+`
+
+const peFoot = `} catch {
   "FAIL $($_.Exception.Message)"
   exit 1
 } finally {
@@ -179,7 +218,7 @@ func fetchRestoreProgram(ctx context.Context, name string) (string, error) {
 // writePEStick makes the restore stick of an ARM PC on the USB disk with
 // this ID.
 func writePEStick(ctx context.Context, id, user string, logf func(string, ...any)) error {
-	exe, err := fetchRestoreProgram(ctx, "omrestore-arm64.exe")
+	exe, err := fetchRestoreProgram(ctx, "omrestore-"+runtime.GOARCH+".exe")
 	if err != nil {
 		return err
 	}

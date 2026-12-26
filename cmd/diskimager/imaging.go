@@ -577,7 +577,11 @@ func runImage(ctx context.Context, dest *destination, prog *progressState, lg *l
 	if err != nil {
 		return nil, fmt.Errorf("creating image: %w", err)
 	}
-	w, err := dimg.NewWriter(sink, metaJSON)
+	newWriter := dimg.NewWriter
+	if dest.plan.Base != nil {
+		newWriter = dimg.NewBaseWriter
+	}
+	w, err := newWriter(sink, metaJSON)
 	if err != nil {
 		return nil, fmt.Errorf("creating image: %w", err)
 	}
@@ -587,6 +591,7 @@ func runImage(ctx context.Context, dest *destination, prog *progressState, lg *l
 		Progress: func(n int64) { prog.done.Add(n) },
 		Logf:     lg.Printf,
 		Prev:     dest.plan.Prev,
+		Base:     dest.plan.Base,
 	})
 	if err != nil {
 		w.Abort()
@@ -609,6 +614,9 @@ func runImage(ctx context.Context, dest *destination, prog *progressState, lg *l
 		copyTime.Round(time.Second), float64(tr.CapturedBytes)/1e6/max(copyTime.Seconds(), 0.001), dest.storedAs())
 	if meta.Parent != nil {
 		lg.Printf("incremental: %s of %s changed since the previous backup", humanBytes(tr.CapturedBytes), humanBytes(total))
+	}
+	if meta.Base != nil {
+		lg.Printf("base image: %s of %s of disk data came from it and was not uploaded", humanBytes(tr.BaseBytes), humanBytes(tr.CapturedBytes-tr.ZeroBytes))
 	}
 	return &imageResult{Path: dest.storedAs(), FileSize: size, Captured: tr.CapturedBytes, Elapsed: time.Since(started),
 		Warnings: len(warnings), SHA256: w.SHA256(), Manifest: w.Manifest(), Changed: tr.CapturedBytes}, nil

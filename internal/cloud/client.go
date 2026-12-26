@@ -526,11 +526,25 @@ func (s *Sink) uploadPart(part int, data []byte) error {
 		}
 		lastErr = fmt.Errorf("uploading part %d: storage replied %s: %s", part, resp.Status, strings.TrimSpace(string(b)))
 		// 403 is retried: a signed URL obtained before a sleep has expired.
-		if resp.StatusCode < 500 && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusRequestTimeout &&
-			resp.StatusCode != http.StatusTooManyRequests {
+		if !retryPart(resp.StatusCode, b) {
 			return lastErr // e.g. BadDigest: retrying would not help
 		}
 	}
+}
+
+// retryPart reports whether a part the storage refused with this status
+// and body is worth sending again. 403: a signed URL obtained before a
+// sleep has expired. S3 answers a connection that stalled (a Wi-Fi pause,
+// a laptop that slept) with 400 and the code RequestTimeout in the body,
+// not with 408.
+func retryPart(status int, body []byte) bool {
+	switch {
+	case status >= 500, status == http.StatusForbidden, status == http.StatusRequestTimeout, status == http.StatusTooManyRequests:
+		return true
+	case status == http.StatusBadRequest:
+		return bytes.Contains(body, []byte("<Code>RequestTimeout</Code>"))
+	}
+	return false
 }
 
 // retryCall runs an API call, waiting out network and server errors.
@@ -698,6 +712,52 @@ func (c *Client) Download(ctx context.Context, path string, w io.Writer) (int64,
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(w, h), resp.Body)
 	return n, h.Sum(nil), err
+}
+
+// TravelLeave tells the portal this PC is about to restart to be wiped
+// for travel, leaving backup behind (portal/travel.go). The portal agrees
+// only if that backup is this PC's, checked and fresh.
+func (c *Client) TravelLeave(ctx context.Context, backup string, setup *portal.LocalSetup) (*portal.TravelLeaveResponse, error) {
+	var r portal.TravelLeaveResponse
+	if err := c.callAuth(ctx, http.MethodPost, "/api/v1/device/travel/leave", c.deviceAuth(), portal.TravelLeaveRequest{Backup: backup, Setup: setup}, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// SharedIndex downloads to dst the index of the base image the portal
+// offered for upload u (u.SharedBase).
+func (c *Client) SharedIndex(ctx context.Context, u *Upload, dst string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+"/api/v1/uploads/"+u.ID+"/shared-index", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Upload "+u.Token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return apiError(resp)
+	}
+	f, err := os.Create(dst + ".part")
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(f, resp.Body)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && (n != u.SharedBase.IndexSize || resp.Header.Get("X-Base-Id") != u.SharedBase.ID) {
+		err = ErrDamaged
+	}
+	if err != nil {
+		os.Remove(dst + ".part")
+		return err
+	}
+	os.Remove(dst)
+	return os.Rename(dst+".part", dst)
 }
 
 // ErrDamaged: a downloaded file's size or checksum is not the expected one.

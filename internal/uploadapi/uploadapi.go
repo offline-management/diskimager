@@ -42,10 +42,13 @@ type CreateRequest struct {
 	ParentSHA256 string `json:"parentSha256,omitempty"`
 	// Gold asks for a gold-source image (always full). Setup, Joined and
 	// Hardware are the PC's state when the capture starts.
-	Gold     bool   `json:"gold,omitempty"`
-	Setup    string `json:"setup,omitempty"`
-	Joined   string `json:"joined,omitempty"`
-	Hardware string `json:"hardware,omitempty"`
+	// SharedBase: this client can store a full backup against the
+	// organization's base image (the response's SharedBase).
+	SharedBase bool   `json:"sharedBase,omitempty"`
+	Gold       bool   `json:"gold,omitempty"`
+	Setup      string `json:"setup,omitempty"`
+	Joined     string `json:"joined,omitempty"`
+	Hardware   string `json:"hardware,omitempty"`
 }
 
 // CreateResponse gives the client its claim code and secret token.
@@ -62,6 +65,16 @@ type CreateResponse struct {
 	Parent      string `json:"parent,omitempty"`
 	ChainLength int    `json:"chainLength,omitempty"` // incrementals since the full image
 	FullReason  string `json:"fullReason,omitempty"`  // why an incremental was refused
+	// SharedBase: store this full backup against the organization's base
+	// image: its index is at uploads/{id}/shared-index.
+	SharedBase *SharedBase `json:"sharedBase,omitempty"`
+}
+
+// SharedBase names the image an organization's backups are stored against.
+type SharedBase struct {
+	ID        string `json:"id"`
+	SHA256    string `json:"sha256"`
+	IndexSize int64  `json:"indexSize"`
 }
 
 // StatusResponse reports an upload's state to its client.
@@ -125,6 +138,12 @@ const (
 	// and later start the PC from the network once, into the restore system.
 	CommandRestart = "restart"
 	RestartRestore = "restore"
+	// RestartRestoreBackup: as RestartRestore, after a backup that the
+	// portal has checked; no backup, no restart.
+	RestartRestoreBackup = "restore-backup"
+	// ReloadTask starts the PC's task text while a reload has it out of
+	// service (backing up, making its restore system).
+	ReloadTask = "Out of service, being reloaded: "
 	// CommandWriteUSB writes the restore system to the USB stick Arg.
 	CommandWriteUSB = "write-usb"
 	// CommandUninstall removes DiskImager from the PC (the PC was removed
@@ -199,6 +218,7 @@ type LastBackup struct {
 	Message  string    `json:"message,omitempty"`
 	Size     int64     `json:"size,omitempty"`
 	Origin   string    `json:"origin,omitempty"`
+	UploadID string    `json:"uploadId,omitempty"` // the portal's upload, when it went there
 }
 
 // DeviceStatus is what a device reports about itself.
@@ -307,6 +327,51 @@ type PollResponse struct {
 	// Diagnostics are read-only questions about the PC (logs, drivers,
 	// devices), asked by an administrator of its organization.
 	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
+	// Travel is set while travel mode is switched on for this machine.
+	Travel *Travel `json:"travel,omitempty"`
+}
+
+// Travel mode states of a machine.
+const (
+	TravelHome    = "home"    // its own Windows is on it
+	TravelLeaving = "leaving" // backed up; the wipe and the gold image are approved
+	TravelAway    = "away"    // the gold image is on it; its backup waits
+)
+
+// Travel tells a PC that travel mode is switched on for it.
+type Travel struct {
+	State string `json:"state"`
+	Image string `json:"image"` // the gold image's name
+}
+
+// TravelLeaveRequest names the backup the PC leaves behind.
+// TravelTask starts DeviceStatus.Task while travel mode runs on the PC;
+// TravelStopped follows it when the procedure stopped with an error.
+const (
+	TravelTask    = "Travel mode: "
+	TravelStopped = "stopped: "
+)
+
+type TravelLeaveRequest struct {
+	Backup string `json:"backup"`
+	// Setup: the PC's own language and time zone, for Windows setup on
+	// the travel image not to ask for them.
+	Setup *LocalSetup `json:"setup,omitempty"`
+}
+
+// LocalSetup has Windows setup on a travel image ask for nothing and make
+// a local account: no work, school or Microsoft account, so the laptop
+// enrolls nowhere. The account has no password until its user sets one,
+// which Windows demands at the next sign-in. The fields may be empty.
+type LocalSetup struct {
+	User       string `json:"user,omitempty"`       // the account's name: that of whoever started the trip
+	Locale     string `json:"locale,omitempty"`     // e.g. en-US: formats, keyboard
+	UILanguage string `json:"uiLanguage,omitempty"` // e.g. en-US
+	TimeZone   string `json:"timeZone,omitempty"`   // Windows time zone ID
+}
+
+type TravelLeaveResponse struct {
+	Image string `json:"image"`
 }
 
 // Diagnostic kinds. All of them only read: files and folders under a
@@ -587,6 +652,11 @@ type RestoreImage struct {
 	// at its first start and restart into OOBE.
 	Seal        bool   `json:"seal,omitempty"`
 	EnrollToken string `json:"enrollToken,omitempty"`
+	// Wipe: discard everything on the disk before the image is written
+	// (travel mode): what the image does not cover must not stay behind.
+	Wipe bool `json:"wipe,omitempty"`
+	// LocalSetup (travel mode): see LocalSetup.
+	LocalSetup *LocalSetup `json:"localSetup,omitempty"`
 }
 
 // RestoreFile is one image of a chain.
@@ -595,6 +665,9 @@ type RestoreFile struct {
 	URL    string `json:"url"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
+	// Base: the image this one is stored against. The restore reads it
+	// once, after this image, for the blocks this image takes from it.
+	Base *RestoreFile `json:"base,omitempty"`
 }
 
 // RestoreProgress is what the PC reports.
